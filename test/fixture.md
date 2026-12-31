@@ -2,6 +2,8 @@
 
 Plain Latin paragraph with an em dash — and “curly quotes”.
 
+Fallback font: ɕ ɾ ɯ and γ and ≥.
+
 ## 日本語の見出し
 
 プランタス・プレス is written ぷらんたす in hiragana. 植物 means plants.

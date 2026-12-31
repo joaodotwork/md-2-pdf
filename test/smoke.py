@@ -5,9 +5,10 @@ Checks the things that have broken silently before, where the conversion
 still exited 0:
 - every mermaid diagram rendered (mermaid-cli 12 rejected --pdfFit, and the
   diagram was left as a code block), including a tall one (1.4.1);
-- Japanese text is present in the PDF rather than dropped (1.5.0).
+- Japanese text is present in the PDF rather than dropped (1.5.0);
+- so are characters the default font lacks, and --strict finds none missing.
 
-Needs pandoc, xelatex (with xeCJK and Harano Aji), mermaid-cli via
+Needs pandoc, xelatex (with xeCJK, Harano Aji and STIX Two), mermaid-cli via
 `npm ci`, and poppler's pdftotext.
 """
 import subprocess
@@ -26,6 +27,7 @@ EXPECTED_TEXT = [
     '植物',              # kanji
     '日本語の見出し',     # CJK in a heading
     'コード',            # CJK in a code block
+    'ɕ ɾ ɯ and γ and ≥',  # not in Latin Modern: set in the fallback fonts
 ]
 
 
@@ -34,7 +36,7 @@ def main() -> int:
         out_pdf = Path(tmp) / 'fixture.pdf'
         result = subprocess.run(
             [sys.executable, str(ROOT / 'md_to_pdf.py'), str(FIXTURE),
-             '-o', str(out_pdf), '-t', str(Path(tmp) / 'work')],
+             '-o', str(out_pdf), '-t', str(Path(tmp) / 'work'), '--strict'],
             capture_output=True, text=True)
         print(result.stdout)
         print(result.stderr, file=sys.stderr)

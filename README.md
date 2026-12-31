@@ -24,6 +24,7 @@ Most markdown-to-pdf converters struggle with diagrams or produce poorly formatt
   - Code blocks wrap soft-overflow lines instead of running off the page (via `fvextra` `breaklines`), with a `↪` continuation marker.
   - Unicode-safe monospace font (DejaVu Sans Mono) — box-drawing characters (`│ └── ├──`) and other non-ASCII glyphs render correctly in code blocks.
   - Japanese text (hiragana, katakana, kanji) is detected automatically and typeset with xeCJK using the Harano Aji fonts that ship with TeX Live — Mincho for body text, Gothic for headings and code. Latin-only documents are unaffected. Requires `xelatex`; Korean (Hangul) is not covered yet.
+  - Characters the document's font lacks (IPA, Greek, `≥`) are set in STIX Two, which ships with TeX Live, instead of vanishing. Requires `xelatex`. A character no font has gives a warning that names it.
   - Customizable margins and geometry.
 - **Multi-Engine Support:** Automatically detects and uses the best available PDF engine (`xelatex`, `pdflatex`, `weasyprint`, or `wkhtmltopdf`).
 - **Batch Processing:** Convert single files or entire directories with one command.
@@ -67,11 +68,17 @@ Convert all markdown files in a directory:
 md-2-pdf ./documentation
 ```
 
+A file that fails does not stop the others. Failures are listed at the end, and
+the exit code is `1` if any file failed or the directory has no markdown files.
+
 ### Advanced Options
 
 ```bash
 # Specify a custom output name
 md-2-pdf proposal.md -o Final_Proposal.pdf
+
+# Exit with 1 if characters are missing from the PDF (for scripts and CI)
+md-2-pdf proposal.md --strict
 
 # Check if all dependencies are correctly installed
 md-2-pdf --check-only
