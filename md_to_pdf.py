@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -78,6 +79,74 @@ def cjk_header() -> str:
         '\\setCJKsansfont[BoldFont=HaranoAjiGothic-Bold.otf]{HaranoAjiGothic-Regular.otf} '
         '\\setCJKmonofont[BoldFont=HaranoAjiGothic-Bold.otf]{HaranoAjiGothic-Regular.otf}'
     )
+
+
+# Pandoc repeats the code point in some versions and leaves it out in others.
+MISSING_CHARACTER = re.compile(
+    r'Missing character: There is no (.) (?:\(U\+[0-9A-F]+\) ?)*in font (.+)')
+
+# Both ship with TeX Live. Text covers IPA and Greek, which the default Latin
+# Modern lacks; Math has the symbols that Text does not, such as ≥.
+FALLBACK_FONT = 'STIXTwoText'
+FALLBACK_MATH_FONT = 'STIXTwoMath-Regular.otf'
+
+
+def split_diagnostics(stderr: bytes) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """Split pandoc's stderr into missing characters and everything else.
+
+    Pandoc warns once per occurrence; each (character, font) pair is returned
+    once, in order of first appearance.
+    """
+    missing: List[Tuple[str, str]] = []
+    other: List[str] = []
+    for line in stderr.decode('utf-8', errors='replace').splitlines():
+        match = MISSING_CHARACTER.search(line)
+        if match:
+            # "[lmroman10-regular]:mapping=t" -> "lmroman10-regular"
+            font = re.sub(r'^\[(.+?)\].*$', r'\1', match.group(2)).rstrip('!')
+            if (match.group(1), font) not in missing:
+                missing.append((match.group(1), font))
+        elif line.strip():
+            other.append(line)
+    return missing, other
+
+
+def has_fallback_font() -> bool:
+    """Return True if TeX can find the fallback fonts."""
+    try:
+        # kpsewhich exits non-zero unless it finds every file.
+        return subprocess.run(
+            ['kpsewhich', f'{FALLBACK_FONT}-Regular.otf', FALLBACK_MATH_FONT],
+            capture_output=True).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def fallback_header(characters: List[str], cjk: bool) -> str:
+    """LaTeX preamble that sets the given characters in the fallback font.
+
+    A character only falls back where the current font lacks it, so one that is
+    missing from the body font keeps its monospace form in code. With xeCJK
+    loaded, the characters must also leave the CJK class, or xeCJK switches
+    them back to the Japanese font.
+    """
+    header = (
+        f'\\newfontfamily\\mdfallbackfont[BoldFont={FALLBACK_FONT}-Bold.otf,'
+        f'ItalicFont={FALLBACK_FONT}-Italic.otf,'
+        f'BoldItalicFont={FALLBACK_FONT}-BoldItalic.otf]'
+        f'{{{FALLBACK_FONT}-Regular.otf}}'
+        f' \\newfontfamily\\mdfallbackmath{{{FALLBACK_MATH_FONT}}}'
+    )
+    for char in characters:
+        code = f'"{ord(char):04X}'
+        if cjk:
+            header += f' \\xeCJKDeclareCharClass{{Default}}{{{code}}}'
+        header += (
+            f' \\newunicodechar{{{char}}}{{\\texorpdfstring{{\\ifmmode {char}\\else'
+            f'\\iffontchar\\font{code} {char}\\else{{\\mdfallbackfont'
+            f'\\iffontchar\\font{code} {char}\\else\\mdfallbackmath {char}\\fi}}\\fi\\fi}}{{{char}}}}}'
+        )
+    return header
 
 
 def find_mermaid_blocks(markdown_content: str) -> List[Tuple[str, str]]:
@@ -212,7 +281,8 @@ def replace_mermaid_with_images(
 def convert_markdown_to_pdf(
     input_path: str,
     output_path: Optional[str] = None,
-    temp_dir: Optional[str] = None
+    temp_dir: Optional[str] = None,
+    strict: bool = False
 ) -> bool:
     """Convert a markdown file to PDF, rendering any mermaid diagrams.
     
@@ -220,6 +290,7 @@ def convert_markdown_to_pdf(
         input_path: Path to the input markdown file
         output_path: Path for the output PDF file (optional)
         temp_dir: Directory to store temporary files (optional)
+        strict: Treat characters missing from the PDF as a failure
         
     Returns:
         True if conversion was successful, False otherwise
@@ -339,8 +410,35 @@ def convert_markdown_to_pdf(
     try:
         result = subprocess.run(cmd, check=True, capture_output=True)
         # Pandoc can drop missing glyphs without failing the conversion.
-        if result.stderr:
-            sys.stderr.write(result.stderr.decode('utf-8', errors='replace'))
+        missing, other = split_diagnostics(result.stderr)
+
+        # Only then convert again, with a fallback font for those characters,
+        # so that every other document renders exactly as before. Combining
+        # marks and format characters depend on their neighbours' font.
+        fallback = list(dict.fromkeys(
+            char for char, _ in missing
+            if unicodedata.category(char)[0] not in 'MC'))
+        if fallback and pdf_engine == 'xelatex' and has_fallback_font():
+            retry = subprocess.run(
+                cmd + ['-V', f'header-includes={fallback_header(fallback, bool(cjk_args))}'],
+                capture_output=True)
+            # On failure the first PDF is still in place, and so are its warnings.
+            if retry.returncode == 0:
+                still_missing, other = split_diagnostics(retry.stderr)
+                # Report the document's own font, not the fallback.
+                chars = {char for char, _ in still_missing}
+                missing = [entry for entry in missing if entry[0] in chars]
+
+        for line in other:
+            print(f"{input_path}: {line}", file=sys.stderr)
+        for char, font in missing:
+            print(f"{input_path}: [WARNING] Missing character: "
+                  f"{char} (U+{ord(char):04X}) is not in font {font}",
+                  file=sys.stderr)
+        if missing and strict:
+            print(f"Error: characters are missing from {output_path} (--strict)",
+                  file=sys.stderr)
+            return False
         print(f"Successfully converted {input_path} to {output_path}")
         return True
     except subprocess.CalledProcessError as e:
@@ -353,14 +451,21 @@ def convert_markdown_to_pdf(
 def process_directory(
     input_dir: str,
     output_dir: Optional[str] = None,
-    temp_dir: Optional[str] = None
-) -> None:
+    temp_dir: Optional[str] = None,
+    strict: bool = False
+) -> bool:
     """Process all markdown files in a directory.
+
+    A file that fails does not stop the rest; failures are listed at the end.
     
     Args:
         input_dir: Directory containing markdown files
         output_dir: Directory to save PDF files (optional)
         temp_dir: Directory to store temporary files (optional)
+        strict: Treat characters missing from a PDF as a failure
+
+    Returns:
+        True if there were files to convert and all of them succeeded
     """
     input_dir_path = Path(input_dir)
     
@@ -376,9 +481,21 @@ def process_directory(
         os.makedirs(temp_dir, exist_ok=True)
     
     # Process each markdown file
-    for md_file in input_dir_path.glob('*.md'):
+    md_files = sorted(input_dir_path.glob('*.md'))
+    if not md_files:
+        print(f"No markdown files found in {input_dir}", file=sys.stderr)
+        return False
+
+    failed = []
+    for md_file in md_files:
         output_path = os.path.join(output_dir, f"{md_file.stem}.pdf")
-        convert_markdown_to_pdf(str(md_file), output_path, temp_dir)
+        if not convert_markdown_to_pdf(str(md_file), output_path, temp_dir, strict):
+            failed.append(md_file)
+
+    print(f"Converted {len(md_files) - len(failed)} of {len(md_files)} files")
+    for md_file in failed:
+        print(f"Failed: {md_file}", file=sys.stderr)
+    return not failed
 
 
 def check_dependencies() -> bool:
@@ -456,6 +573,11 @@ def main() -> None:
         action='store_true',
         help='Only check dependencies without converting'
     )
+    parser.add_argument(
+        '--strict',
+        action='store_true',
+        help='Exit with 1 if characters are missing from a PDF because no font has them'
+    )
     
     args = parser.parse_args()
 
@@ -477,9 +599,10 @@ def main() -> None:
     # Process input
     input_path = Path(args.input)
     if input_path.is_dir():
-        process_directory(args.input, args.output, args.temp_dir)
+        if not process_directory(args.input, args.output, args.temp_dir, args.strict):
+            sys.exit(1)
     elif input_path.is_file():
-        if not convert_markdown_to_pdf(args.input, args.output, args.temp_dir):
+        if not convert_markdown_to_pdf(args.input, args.output, args.temp_dir, args.strict):
             sys.exit(1)
     else:
         print(f"Input path does not exist: {args.input}")
