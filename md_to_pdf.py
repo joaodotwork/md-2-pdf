@@ -337,7 +337,10 @@ def convert_markdown_to_pdf(
         ])
     
     try:
-        subprocess.run(cmd, check=True, capture_output=True)
+        result = subprocess.run(cmd, check=True, capture_output=True)
+        # Pandoc can drop missing glyphs without failing the conversion.
+        if result.stderr:
+            sys.stderr.write(result.stderr.decode('utf-8', errors='replace'))
         print(f"Successfully converted {input_path} to {output_path}")
         return True
     except subprocess.CalledProcessError as e:
